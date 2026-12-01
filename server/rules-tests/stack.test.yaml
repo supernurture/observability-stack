@@ -1,0 +1,330 @@
+rule_files:
+  - ../rules/stack.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # app-01's agent stops after 10 minutes; app-02's keeps reporting.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="alloy", host="app-01"}'
+        values: "1x10 _x30"
+      - series: 'up{job="alloy", host="app-02"}'
+        values: "1x40"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: AgentNotReporting
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: AgentNotReporting
+        exp_alerts:
+          - exp_labels: {severity: critical, host: app-01}
+            exp_annotations:
+              summary: "No signals from host app-01"
+              description: "The agent on app-01 has sent nothing for 5 minutes: its logs, metrics and traces are not arriving."
+              runbook: docs/runbooks/AgentNotReporting.md
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="billing-api", host="app-01", instance="billing-1"}'
+        values: "1 1 0x10"
+      - series: 'up{job="alloy", host="app-01", instance="alloy"}'
+        values: "0x12"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: TargetDown
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: TargetDown
+        exp_alerts:
+          - exp_labels: {severity: warning, job: billing-api, host: app-01, instance: billing-1}
+            exp_annotations:
+              summary: "billing-api on app-01 cannot be scraped"
+              description: "The agent on app-01 has failed to scrape billing-1 for 5 minutes."
+              runbook: docs/runbooks/TargetDown.md
+
+  # / at 5% free is both filling and almost full; /data at 15% only filling; /srv at 50% neither.
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{host="app-01", mountpoint="/"}'
+        values: "5x30"
+      - series: 'node_filesystem_size_bytes{host="app-01", mountpoint="/"}'
+        values: "100x30"
+      - series: 'node_filesystem_avail_bytes{host="app-01", mountpoint="/data"}'
+        values: "15x30"
+      - series: 'node_filesystem_size_bytes{host="app-01", mountpoint="/data"}'
+        values: "100x30"
+      - series: 'node_filesystem_avail_bytes{host="app-01", mountpoint="/srv"}'
+        values: "50x30"
+      - series: 'node_filesystem_size_bytes{host="app-01", mountpoint="/srv"}'
+        values: "100x30"
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: DiskFilling
+        exp_alerts:
+          - exp_labels: {severity: warning, host: app-01, mountpoint: /}
+            exp_annotations:
+              summary: "/ on app-01 is over 80% full"
+              description: "5% left on /."
+              runbook: docs/runbooks/DiskFilling.md
+          - exp_labels: {severity: warning, host: app-01, mountpoint: /data}
+            exp_annotations:
+              summary: "/data on app-01 is over 80% full"
+              description: "15% left on /data."
+              runbook: docs/runbooks/DiskFilling.md
+      - eval_time: 6m
+        alertname: DiskAlmostFull
+        exp_alerts:
+          - exp_labels: {severity: critical, host: app-01, mountpoint: /}
+            exp_annotations:
+              summary: "/ on app-01 is over 90% full"
+              description: "5% left on /."
+              runbook: docs/runbooks/DiskAlmostFull.md
+
+  # /loki loses 3% an hour from 60% free: below half after 3h20m, so quiet at 2h and firing by 14h. /steady is flat.
+  - interval: 1m # samples further apart than 5m go stale between evaluations
+    input_series:
+      - series: 'node_filesystem_avail_bytes{host="stack", mountpoint="/loki"}'
+        values: "600-0.5x1200"
+      - series: 'node_filesystem_size_bytes{host="stack", mountpoint="/loki"}'
+        values: "1000x1200"
+      - series: 'node_filesystem_avail_bytes{host="stack", mountpoint="/steady"}'
+        values: "300x1200"
+      - series: 'node_filesystem_size_bytes{host="stack", mountpoint="/steady"}'
+        values: "1000x1200"
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: DiskFillingFast
+        exp_alerts: []
+      - eval_time: 14h
+        alertname: DiskFillingFast
+        exp_alerts:
+          - exp_labels: {severity: warning, host: stack, mountpoint: /loki}
+            exp_annotations:
+              summary: "/loki on stack will be full within a day"
+              description: "At the last 6 hours' rate, /loki runs out of space in under 24 hours."
+              runbook: docs/runbooks/DiskFillingFast.md
+
+  - interval: 1m
+    input_series:
+      - series: 'loki_discarded_samples_total{reason="line_too_long"}'
+        values: "0+10x20"
+      - series: 'prometheus_http_requests_total{handler="/api/v1/write", code="204"}'
+        values: "0+100x20"
+      - series: 'prometheus_http_requests_total{handler="/api/v1/write", code="400"}'
+        values: "0x20"
+      - series: 'prometheus_api_remote_write_invalid_labels_samples_total'
+        values: "0x20"
+      - series: 'tempo_discarded_spans_total{reason="trace_too_large"}'
+        values: "0+1x20"
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: LogsDiscarded
+        exp_alerts:
+          - exp_labels: {severity: warning, reason: line_too_long}
+            exp_annotations:
+              summary: "Loki is discarding log lines (line_too_long)"
+              description: "Rate limits only delay: agents retry for about an hour. Any other reason loses the lines."
+              runbook: docs/runbooks/LogsDiscarded.md
+      - eval_time: 16m
+        alertname: SamplesRejected
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SpansDiscarded
+        exp_alerts:
+          - exp_labels: {severity: warning, reason: trace_too_large}
+            exp_annotations:
+              summary: "Tempo is discarding spans (trace_too_large)"
+              description: "Rate limits only delay, while the agent has queue room. Any other reason loses the spans."
+              runbook: docs/runbooks/SpansDiscarded.md
+
+  # A refused write fires; so do samples with invalid labels.
+  - interval: 1m
+    input_series:
+      - series: 'prometheus_http_requests_total{handler="/api/v1/write", code="400"}'
+        values: "0+2x20"
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: SamplesRejected
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "Prometheus is rejecting pushed samples"
+              description: "A 4xx loses the samples in the write at once; a 429 or 5xx is retried by the agent."
+              runbook: docs/runbooks/SamplesRejected.md
+
+  - interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: {severity: none}
+            exp_annotations:
+              summary: "The alerting pipeline is working"
+              description: "Fires forever by design; see the runbook for the heartbeat that watches it."
+              runbook: docs/runbooks/Watchdog.md
+
+  # app-01 is in trouble; app-02 has the same series, healthy. A full log queue is not a span queue.
+  - interval: 1m
+    input_series:
+      - series: 'otelcol_processor_memory_limiter_refused_spans_total{job="alloy", host="app-01"}'
+        values: "0+5x30"
+      - series: 'otelcol_processor_memory_limiter_refused_spans_total{job="alloy", host="app-02"}'
+        values: "7x30"
+      - series: 'otelcol_exporter_queue_size{job="alloy", host="app-01", data_type="traces"}'
+        values: "900x30"
+      - series: 'otelcol_exporter_queue_capacity{job="alloy", host="app-01", data_type="traces"}'
+        values: "1000x30"
+      - series: 'otelcol_exporter_queue_size{job="alloy", host="app-02", data_type="logs"}'
+        values: "1000x30"
+      - series: 'otelcol_exporter_queue_capacity{job="alloy", host="app-02", data_type="logs"}'
+        values: "1000x30"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AgentRefusingSpans
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: AgentRefusingSpans
+        exp_alerts:
+          - exp_labels: {severity: warning, host: app-01}
+            exp_annotations:
+              summary: "The agent on app-01 is refusing spans"
+              description: "It is at its memory limit; services retry briefly, then lose the spans."
+              runbook: docs/runbooks/AgentRefusingSpans.md
+      - eval_time: 1m
+        alertname: AgentSpanQueueFilling
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: AgentSpanQueueFilling
+        exp_alerts:
+          - exp_labels: {severity: warning, host: app-01}
+            exp_annotations:
+              summary: "The span queue on app-01 is 90% full"
+              description: "Once full, the agent drops spans while still answering services 200."
+              runbook: docs/runbooks/AgentSpanQueueFilling.md
+
+  # Both ways to lose spans count on one host, and a burst resolves once it leaves the hour.
+  - interval: 1m
+    input_series:
+      - series: 'otelcol_exporter_enqueue_failed_spans_total{job="alloy", host="app-01"}'
+        values: "0x9 60x120"
+      - series: 'otelcol_exporter_send_failed_spans_total{job="alloy", host="app-01", error_permanent="true"}'
+        values: "0x9 60x120"
+      - series: 'otelcol_exporter_send_failed_spans_total{job="alloy", host="app-02", error_permanent="false"}'
+        values: "0x130"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: AgentLosingSpans
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: AgentLosingSpans
+        exp_alerts:
+          - exp_labels: {severity: critical, host: app-01}
+            exp_annotations:
+              summary: "The agent on app-01 has lost spans"
+              description: "About 120 in the last hour: its queue was full, or the stack refused them."
+              runbook: docs/runbooks/AgentLosingSpans.md
+      - eval_time: 80m
+        alertname: AgentLosingSpans
+        exp_alerts: []
+
+  # One batch lost, once: the counter is born at 512 and never moves, which increase() alone reads as 0.
+  - interval: 1m
+    input_series:
+      - series: 'otelcol_exporter_send_failed_spans_total{job="alloy", host="app-01", error_permanent="true"}'
+        values: "_x10 512x120"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: AgentLosingSpans
+        exp_alerts:
+          - exp_labels: {severity: critical, host: app-01}
+            exp_annotations:
+              summary: "The agent on app-01 has lost spans"
+              description: "About 512 in the last hour: its queue was full, or the stack refused them."
+              runbook: docs/runbooks/AgentLosingSpans.md
+      - eval_time: 80m
+        alertname: AgentLosingSpans
+        exp_alerts: []
+
+  # app-01 loses 60 once and is quiet an hour later; app-02's counter sits at zero.
+  - interval: 1m
+    input_series:
+      - series: 'loki_write_dropped_entries_total{job="alloy", host="app-01", reason="ingester_error"}'
+        values: "0x9 60x120"
+      - series: 'loki_write_dropped_entries_total{job="alloy", host="app-02", reason="ingester_error"}'
+        values: "0x130"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: AgentLosingLogs
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: AgentLosingLogs
+        exp_alerts:
+          - exp_labels: {severity: critical, host: app-01}
+            exp_annotations:
+              summary: "The agent on app-01 has lost log lines"
+              description: "About 60 in the last hour: the stack refused them, or stayed unreachable past the retries."
+              runbook: docs/runbooks/AgentLosingLogs.md
+      - eval_time: 80m
+        alertname: AgentLosingLogs
+        exp_alerts: []
+
+  # First seen already at 60, as after an outage longer than the window.
+  - interval: 1m
+    input_series:
+      - series: 'loki_write_dropped_entries_total{job="alloy", host="app-01", reason="ingester_error"}'
+        values: "_x10 60x120"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: AgentLosingLogs
+        exp_alerts:
+          - exp_labels: {severity: critical, host: app-01}
+            exp_annotations:
+              summary: "The agent on app-01 has lost log lines"
+              description: "About 60 in the last hour: the stack refused them, or stayed unreachable past the retries."
+              runbook: docs/runbooks/AgentLosingLogs.md
+      - eval_time: 80m
+        alertname: AgentLosingLogs
+        exp_alerts: []
+
+  # app-01 loses 60 once and is quiet an hour later; app-02's counter sits at zero.
+  - interval: 1m
+    input_series:
+      - series: 'prometheus_remote_storage_samples_failed_total{job="alloy", host="app-01"}'
+        values: "0x9 60x120"
+      - series: 'prometheus_remote_storage_samples_failed_total{job="alloy", host="app-02"}'
+        values: "0x130"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: AgentLosingMetrics
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: AgentLosingMetrics
+        exp_alerts:
+          - exp_labels: {severity: critical, host: app-01}
+            exp_annotations:
+              summary: "The agent on app-01 has lost samples"
+              description: "About 60 in the last hour: the stack refused them."
+              runbook: docs/runbooks/AgentLosingMetrics.md
+      - eval_time: 80m
+        alertname: AgentLosingMetrics
+        exp_alerts: []
+
+  # First seen already at 60, as after an outage longer than the window.
+  - interval: 1m
+    input_series:
+      - series: 'prometheus_remote_storage_samples_failed_total{job="alloy", host="app-01"}'
+        values: "_x10 60x120"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: AgentLosingMetrics
+        exp_alerts:
+          - exp_labels: {severity: critical, host: app-01}
+            exp_annotations:
+              summary: "The agent on app-01 has lost samples"
+              description: "About 60 in the last hour: the stack refused them."
+              runbook: docs/runbooks/AgentLosingMetrics.md
+      - eval_time: 80m
+        alertname: AgentLosingMetrics
+        exp_alerts: []

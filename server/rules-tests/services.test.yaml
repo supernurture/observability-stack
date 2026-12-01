@@ -1,0 +1,72 @@
+rule_files:
+  - ../rules/services.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # api: 10 req/s, 1 of them a 5xx (10%), half under 0.1s and half at 2.5s. quiet: 0.05 req/s, all 5xx.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{service_name="api", env="production", http_response_status_code="200"}'
+        values: "0+540x30"
+      - series: 'http_server_request_duration_seconds_count{service_name="api", env="production", http_response_status_code="500"}'
+        values: "0+60x30"
+      - series: 'http_server_request_duration_seconds_bucket{service_name="api", env="production", http_response_status_code="200", le="0.1"}'
+        values: "0+300x30"
+      - series: 'http_server_request_duration_seconds_bucket{service_name="api", env="production", http_response_status_code="200", le="2.5"}'
+        values: "0+600x30"
+      - series: 'http_server_request_duration_seconds_bucket{service_name="api", env="production", http_response_status_code="200", le="+Inf"}'
+        values: "0+600x30"
+      - series: 'http_server_request_duration_seconds_count{service_name="quiet", env="production", http_response_status_code="500"}'
+        values: "0+3x30"
+    promql_expr_test:
+      - expr: service_name:http_server_requests:rate5m{service_name="api"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'service_name:http_server_requests:rate5m{service_name="api", env="production"}'
+            value: 10
+      - expr: service_name:http_server_errors:ratio_rate5m{service_name="api"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'service_name:http_server_errors:ratio_rate5m{service_name="api", env="production"}'
+            value: 0.1
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: HighErrorRatio
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: HighErrorRatio
+        exp_alerts:
+          - exp_labels: {severity: critical, service_name: api, env: production}
+            exp_annotations:
+              summary: "api answers 10% of requests with a 5xx"
+              description: "More than 5% of api's requests in production have failed for 10 minutes."
+              runbook: docs/runbooks/HighErrorRatio.md
+      - eval_time: 20m
+        alertname: HighLatency
+        exp_alerts:
+          - exp_labels: {severity: warning, service_name: api, env: production}
+            exp_annotations:
+              summary: "api's p95 latency is 2.26s"
+              description: "The slowest 5% of api's requests in production have taken over 1s for 10 minutes."
+              runbook: docs/runbooks/HighLatency.md
+
+  - interval: 1m
+    input_series:
+      - series: 'go_sql_in_use_connections{service_name="api", db_name="postgres/main"}'
+        values: "24x30"
+      - series: 'go_sql_max_open_connections{service_name="api", db_name="postgres/main"}'
+        values: "25x30"
+      - series: 'go_sql_in_use_connections{service_name="api", db_name="postgres/unbounded"}'
+        values: "24x30"
+      - series: 'go_sql_max_open_connections{service_name="api", db_name="postgres/unbounded"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ConnectionPoolSaturated
+        exp_alerts:
+          - exp_labels: {severity: warning, service_name: api, db_name: postgres/main}
+            exp_annotations:
+              summary: "api's pool postgres/main is over 90% in use"
+              description: "Requests on api are likely waiting for a database connection."
+              runbook: docs/runbooks/ConnectionPoolSaturated.md

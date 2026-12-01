@@ -1,0 +1,78 @@
+# The host agent: one per host that runs services, the stack's own host included. See docs/onboarding.md.
+name: observability-agent
+
+services:
+  alloy:
+    image: grafana/alloy:v1.21.3@sha256:8ab871206bd2d8f89277f53abffee5f452a293980788d52f85fa183a87a505a4
+    restart: unless-stopped
+    command:
+      - run
+      - /etc/alloy
+      - --storage.path=/var/lib/alloy/data
+      - --server.http.listen-addr=0.0.0.0:12345
+    environment:
+      CENTRAL_URL: ${CENTRAL_URL:?set CENTRAL_URL, the stack's https URL}
+      HOST_NAME: ${HOST_NAME:?set HOST_NAME, the host label on every signal and the ingest user}
+      INGEST_PASSWORD: ${INGEST_PASSWORD:?set INGEST_PASSWORD, from scripts/add-host.sh}
+      ENV: ${ENV:-production}
+      TLS_INSECURE_SKIP_VERIFY: ${TLS_INSECURE_SKIP_VERIFY:-false}
+      # Under the trace limiter's soft limit (256 MiB less 20%), so Go collects before spans are refused.
+      GOMEMLIMIT: 200MiB
+    volumes:
+      - ./alloy:/etc/alloy:ro
+      - ./targets:/etc/alloy-targets:ro
+      - alloy-data:/var/lib/alloy/data # read positions and the metrics WAL, so a restart loses neither
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ${HOST_LOG_DIR:-/var/log/apps}:/var/log/apps:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro,rslave
+    ports:
+      # OTLP for services running on the host itself; containers use the observability network.
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:12345:12345" # the agent's UI: each component's health, for debugging
+    networks:
+      observability:
+        aliases: [agent]
+      docker-api:
+    extra_hosts:
+      - host.docker.internal:host-gateway # reaches services listed in targets/
+    depends_on: [docker-proxy]
+    cpus: 0.5
+    mem_limit: 512m
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  # A :ro mount of docker.sock still allows every API call, starting containers included. Here only GETs under
+  # /containers and /networks pass: no writes, but any container's environment, logs and files can be read.
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      NETWORKS: 1
+      EVENTS: 0
+      POST: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+    read_only: true
+    tmpfs: [/run, /tmp] # its entrypoint renders haproxy.cfg into /tmp
+    cpus: 0.25
+    mem_limit: 64m
+    logging: *logging
+
+volumes:
+  alloy-data:
+
+networks:
+  # Created here, joined by every container the agent scrapes or that sends it traces (external: true).
+  observability:
+    name: observability
+  # The proxy's alone: nothing else can reach the Docker API through it.
+  docker-api:
+    internal: true

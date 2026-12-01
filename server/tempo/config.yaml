@@ -1,0 +1,60 @@
+# Tempo, monolithic on the local filesystem. The metrics generator turns spans into RED metrics and the
+# service graph, remote-written to Prometheus with exemplars.
+server:
+  http_listen_port: 3200
+  log_format: json
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+# Retention is the scheduler's job in Tempo 3; the worker carries the same value.
+backend_scheduler:
+  provider:
+    compaction:
+      compaction:
+        block_retention: ${TEMPO_RETENTION:-336h}
+
+backend_worker:
+  compaction:
+    block_retention: ${TEMPO_RETENTION:-336h}
+
+metrics_generator:
+  registry:
+    external_labels:
+      source: tempo
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+
+# Explicit caps: a service that floods spans, or a span name that grows without bound, is refused at
+# these instead of growing the disk and the generated series.
+overrides:
+  defaults:
+    ingestion:
+      rate_limit_bytes: 5000000
+      burst_size_bytes: 8000000
+      max_traces_per_user: 10000
+    global:
+      max_bytes_per_trace: 5000000
+    metrics_generator:
+      processors: [service-graphs, span-metrics]
+      max_active_series: 20000
+
+usage_report:
+  reporting_enabled: false

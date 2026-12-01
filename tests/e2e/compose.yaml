@@ -1,0 +1,60 @@
+# A reference service for the e2e test: go-template, pinned, in both log modes, with its dependencies.
+name: obs-e2e-apps
+
+x-app: &app
+  build:
+    # A service that follows docs/contract.md; pinned so a template change cannot break this test.
+    context: https://github.com/supernurture/go-template.git#b1ea640cdabdcc36dcedb9525aaa4eb8c4e9c0e1
+  image: obs-e2e-go-template:b1ea640
+  environment:
+    TZ: Asia/Jakarta # outside UTC, so the agent must parse zap's colon-less offset
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_started
+  networks: [default, observability]
+
+services:
+  api:
+    <<: *app
+    volumes:
+      - ./app-config.yaml:/app/configs/config.yaml:ro
+    labels:
+      observability.service_name: e2e-api
+      observability.metrics_port: "9464"
+    logging:
+      driver: json-file
+      options:
+        labels-regex: "^observability\\."
+
+  # Logs to files only, as a service on a host would; the agent reads them from HOST_LOG_DIR.
+  files:
+    <<: *app
+    volumes:
+      - ./app-files-config.yaml:/app/configs/config.yaml:ro
+      - ${HOST_LOG_DIR:?set HOST_LOG_DIR to the agent's}:/logs
+    labels:
+      observability.metrics_port: "9464"
+      observability.service_name: e2e-files
+
+  postgres:
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: example
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d example"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+
+networks:
+  observability:
+    name: observability
+    external: true

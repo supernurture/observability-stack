@@ -1,0 +1,163 @@
+# The stack and its agents: is everything still reporting, and is anything being thrown away?
+groups:
+  - name: observability-stack
+    rules:
+      # Always firing, routed to an outside heartbeat: if it stops arriving, the stack itself is down.
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "The alerting pipeline is working"
+          description: "Fires forever by design; see the runbook for the heartbeat that watches it."
+          runbook: docs/runbooks/Watchdog.md
+
+      # A host whose agent reported in the last 6h but not now; a host never seen cannot be missed.
+      - alert: AgentNotReporting
+        expr: max by (host) (max_over_time(up{job="alloy"}[6h])) unless max by (host) (up{job="alloy"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No signals from host {{ $labels.host }}"
+          description: "The agent on {{ $labels.host }} has sent nothing for 5 minutes: its logs, metrics and traces are not arriving."
+          runbook: docs/runbooks/AgentNotReporting.md
+
+      - alert: TargetDown
+        expr: up{job!="alloy"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }} on {{ $labels.host }} cannot be scraped"
+          description: "The agent on {{ $labels.host }} has failed to scrape {{ $labels.instance }} for 5 minutes."
+          runbook: docs/runbooks/TargetDown.md
+
+      # Tiered, per filesystem, so each data volume from scripts/data-volume.sh warns on its own.
+      - alert: DiskFilling
+        expr: node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.20
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.mountpoint }} on {{ $labels.host }} is over 80% full"
+          description: "{{ $value | humanizePercentage }} left on {{ $labels.mountpoint }}."
+          runbook: docs/runbooks/DiskFilling.md
+
+      - alert: DiskAlmostFull
+        expr: node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.10
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.mountpoint }} on {{ $labels.host }} is over 90% full"
+          description: "{{ $value | humanizePercentage }} left on {{ $labels.mountpoint }}."
+          runbook: docs/runbooks/DiskAlmostFull.md
+
+      # The surge a percentage misses: half free now, gone within a day at the last 6 hours' rate.
+      - alert: DiskFillingFast
+        expr: |
+          predict_linear(node_filesystem_avail_bytes[6h], 24 * 3600) < 0
+            and node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.50
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.mountpoint }} on {{ $labels.host }} will be full within a day"
+          description: "At the last 6 hours' rate, {{ $labels.mountpoint }} runs out of space in under 24 hours."
+          runbook: docs/runbooks/DiskFillingFast.md
+
+      - alert: LogsDiscarded
+        expr: sum by (reason) (rate(loki_discarded_samples_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Loki is discarding log lines ({{ $labels.reason }})"
+          description: "Rate limits only delay: agents retry for about an hour. Any other reason loses the lines."
+          runbook: docs/runbooks/LogsDiscarded.md
+
+      # A refused remote write is a whole batch. A wrong password never gets here: Caddy refuses it first.
+      - alert: SamplesRejected
+        expr: |
+          sum(rate(prometheus_http_requests_total{handler="/api/v1/write", code=~"4..|5.."}[5m])) > 0
+            or sum(rate(prometheus_api_remote_write_invalid_labels_samples_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus is rejecting pushed samples"
+          description: "A 4xx loses the samples in the write at once; a 429 or 5xx is retried by the agent."
+          runbook: docs/runbooks/SamplesRejected.md
+
+      # The service gets a 503 and retries for about a minute, so spans are at risk rather than lost.
+      - alert: AgentRefusingSpans
+        expr: sum by (host) (rate(otelcol_processor_memory_limiter_refused_spans_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The agent on {{ $labels.host }} is refusing spans"
+          description: "It is at its memory limit; services retry briefly, then lose the spans."
+          runbook: docs/runbooks/AgentRefusingSpans.md
+
+      - alert: AgentSpanQueueFilling
+        expr: |
+          max by (host) (otelcol_exporter_queue_size{data_type="traces"}
+            / otelcol_exporter_queue_capacity{data_type="traces"}) > 0.8
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The span queue on {{ $labels.host }} is {{ $value | humanizePercentage }} full"
+          description: "Once full, the agent drops spans while still answering services 200."
+          runbook: docs/runbooks/AgentSpanQueueFilling.md
+
+      # Over an hour: with the stack down these counters arrive late, after a 5m rate would miss them.
+      # The second half catches a counter born at its first failure, whose increase() is 0.
+      - alert: AgentLosingSpans
+        expr: |
+          sum by (host) (increase({__name__=~"otelcol_exporter_(enqueue|send)_failed_spans_total"}[1h])) > 0
+            or sum by (host) (
+              {__name__=~"otelcol_exporter_(enqueue|send)_failed_spans_total"}
+                unless {__name__=~"otelcol_exporter_(enqueue|send)_failed_spans_total"} offset 1h
+            ) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The agent on {{ $labels.host }} has lost spans"
+          description: "About {{ $value | humanize }} in the last hour: its queue was full, or the stack refused them."
+          runbook: docs/runbooks/AgentLosingSpans.md
+
+      # Logs and metrics, as AgentLosingSpans.
+      - alert: AgentLosingLogs
+        expr: |
+          sum by (host) (increase(loki_write_dropped_entries_total[1h])) > 0
+            or sum by (host) (loki_write_dropped_entries_total unless loki_write_dropped_entries_total offset 1h) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The agent on {{ $labels.host }} has lost log lines"
+          description: "About {{ $value | humanize }} in the last hour: the stack refused them, or stayed unreachable past the retries."
+          runbook: docs/runbooks/AgentLosingLogs.md
+
+      - alert: AgentLosingMetrics
+        expr: |
+          sum by (host) (increase(prometheus_remote_storage_samples_failed_total[1h])) > 0
+            or sum by (host) (prometheus_remote_storage_samples_failed_total unless prometheus_remote_storage_samples_failed_total offset 1h) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The agent on {{ $labels.host }} has lost samples"
+          description: "About {{ $value | humanize }} in the last hour: the stack refused them."
+          runbook: docs/runbooks/AgentLosingMetrics.md
+
+      - alert: SpansDiscarded
+        expr: sum by (reason) (rate(tempo_discarded_spans_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tempo is discarding spans ({{ $labels.reason }})"
+          description: "Rate limits only delay, while the agent has queue room. Any other reason loses the spans."
+          runbook: docs/runbooks/SpansDiscarded.md

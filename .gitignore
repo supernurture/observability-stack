@@ -1,0 +1,9 @@
+# Secrets: copied from .env.example, per host
+.env
+# Each host's ingest credentials, from scripts/add-host.sh; local/ingest-users is for tests and stays.
+server/proxy/users/*.caddy
+
+# What local services write for the agent to read
+agent/local-logs/
+
+__pycache__/

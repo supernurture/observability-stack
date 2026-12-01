@@ -1,0 +1,19 @@
+# Prometheus as a store: agents and Tempo push in by remote write; it scrapes nothing itself, since each
+# host's agent scrapes its own targets, the stack's included. Retention and limits are flags in compose.
+global:
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/rules/*.yaml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]
+
+storage:
+  tsdb:
+    # An agent back from an outage replays samples a little out of order.
+    out_of_order_time_window: 10m
+  exemplars:
+    max_exemplars: 100000

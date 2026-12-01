@@ -1,0 +1,160 @@
+// Logs, two sources into one pipeline: container output from Docker's json-file logs, and log files
+// under /var/log/apps for services that run on the host. Both end in loki.process "contract".
+
+// Docker's files, not its API, so a container that exited at once is still read (docs/adr/0004).
+// The name is the observability.service_name label that labels-regex copies into attrs; none, dropped.
+local.file_match "docker" {
+	path_targets = [{"__path__" = "/var/lib/docker/containers/*/*-json.log"}]
+	sync_period  = "5s"
+}
+
+loki.source.file "docker" {
+	targets    = local.file_match.docker.targets
+	forward_to = [loki.process.docker.receiver]
+}
+
+loki.process "docker" {
+	stage.json {
+		expressions = {
+			log          = "log",
+			stream       = "stream",
+			time         = "time",
+			service_name = "attrs.\"observability.service_name\"",
+		}
+	}
+
+	stage.labels {
+		values = {service_name = ""}
+	}
+
+	stage.match {
+		selector = "{service_name=\"\"}"
+		action   = "drop"
+	}
+
+	// Docker's receive time; the contract stage replaces it with the line's own when it has one.
+	stage.timestamp {
+		source = "time"
+		format = "RFC3339Nano"
+	}
+
+	stage.structured_metadata {
+		values = {stream = ""}
+	}
+
+	stage.template {
+		source   = "log"
+		template = "{{ TrimSpace .Value }}"
+	}
+
+	stage.output {
+		source = "log"
+	}
+
+	stage.label_drop {
+		values = ["filename"]
+	}
+
+	forward_to = [loki.process.contract.receiver]
+}
+
+// Services on the host write files under HOST_LOG_DIR, mounted here; go-template's layout is
+// <app>/app-<date>.log. The service name is the line's application_name, else the directory.
+local.file_match "files" {
+	path_targets = [{"__path__" = "/var/log/apps/**/*.log"}]
+	sync_period  = "10s"
+}
+
+loki.source.file "files" {
+	targets    = local.file_match.files.targets
+	forward_to = [loki.process.files.receiver]
+}
+
+loki.process "files" {
+	stage.json {
+		expressions = {app = "application_name"}
+	}
+
+	stage.regex {
+		source     = "filename"
+		expression = "^/var/log/apps/(?P<dir>[^/]+)/"
+	}
+
+	stage.template {
+		source   = "service_name"
+		template = "{{ if .app }}{{ .app }}{{ else }}{{ .dir }}{{ end }}"
+	}
+
+	stage.labels {
+		values = {service_name = ""}
+	}
+
+	// A date in the file name would otherwise start a new stream every day.
+	stage.label_drop {
+		values = ["filename"]
+	}
+
+	forward_to = [loki.process.contract.receiver]
+}
+
+// The contract fields (docs/contract.md): level as a label, the line's own time, and the per-request
+// IDs as structured metadata, never labels. A line that is not JSON passes through unchanged.
+loki.process "contract" {
+	stage.json {
+		expressions = {
+			level      = "level",
+			ts         = "timestamp",
+			trace_id   = "trace_id",
+			span_id    = "span_id",
+			request_id = "request_id",
+		}
+	}
+
+	stage.labels {
+		values = {level = ""}
+	}
+
+	// zap's ISO 8601 layout first: outside UTC its offset has no colon, which RFC 3339 rejects.
+	stage.timestamp {
+		source            = "ts"
+		format            = "2006-01-02T15:04:05.000Z0700"
+		fallback_formats  = ["RFC3339Nano"]
+		action_on_failure = "skip"
+	}
+
+	stage.structured_metadata {
+		values = {
+			trace_id   = "",
+			span_id    = "",
+			request_id = "",
+		}
+	}
+
+	forward_to = [loki.write.central.receiver]
+}
+
+loki.write "central" {
+	endpoint {
+		url = sys.env("CENTRAL_URL") + "/loki/api/v1/push"
+
+		// About an hour of retries, doubling to 5m, before a refused batch is dropped: room to fix a full
+		// LOKI_DATA or a stack outage.
+		min_backoff_period  = "500ms"
+		max_backoff_period  = "5m"
+		max_backoff_retries = 20
+
+		basic_auth {
+			username = sys.env("HOST_NAME")
+			password = sys.env("INGEST_PASSWORD")
+		}
+
+		tls_config {
+			insecure_skip_verify = sys.env("TLS_INSECURE_SKIP_VERIFY") == "true"
+		}
+	}
+
+	external_labels = {
+		host = sys.env("HOST_NAME"),
+		env  = sys.env("ENV"),
+	}
+}

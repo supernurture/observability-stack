@@ -1,0 +1,2 @@
+# Fixed for development and tests: caddy hash-password --plaintext local-ingest-password | base64 -w0
+local JDJhJDE0JFI5Tk1BaGNPcFJJeU1MQ1dMSzV3dHVyelUwaUQyQ1B6WHhLM3ROVUJvckRoQlVWSnByRVJl

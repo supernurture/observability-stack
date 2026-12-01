@@ -1,0 +1,35 @@
+// The host agent: collects next to the services and pushes to the central stack through its proxy.
+// Every .alloy file in this directory is one config; this one holds what the others share.
+
+// Where to push and as whom; CENTRAL_URL is the proxy, and each host is its own ingest user.
+otelcol.auth.basic "central" {
+	username = sys.env("HOST_NAME")
+	password = sys.env("INGEST_PASSWORD")
+}
+
+// Containers to scrape, filtered in metrics.alloy; logs come from Docker's files instead (logs.alloy).
+discovery.docker "containers" {
+	host             = "tcp://docker-proxy:2375" // read-only: see docker-proxy in compose.yaml
+	refresh_interval = "5s"
+	// Every network, not the first only: the one the agent scrapes on may not be a container's first.
+	match_first_network = false
+}
+
+// The agent's own health: up{job="alloy"} per host is what AgentNotReporting watches.
+prometheus.exporter.self "agent" { }
+
+// The exporter labels itself job="integrations/self", which job_name does not override.
+discovery.relabel "agent" {
+	targets = prometheus.exporter.self.agent.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "alloy"
+	}
+}
+
+prometheus.scrape "agent" {
+	targets         = discovery.relabel.agent.output
+	scrape_interval = "15s"
+	forward_to      = [prometheus.relabel.identity.receiver]
+}

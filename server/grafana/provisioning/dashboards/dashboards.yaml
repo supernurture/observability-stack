@@ -1,0 +1,10 @@
+# Dashboards are code: edit the JSON in git. A UI change is refused rather than silently lost.
+apiVersion: 1
+
+providers:
+  - name: observability-stack
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

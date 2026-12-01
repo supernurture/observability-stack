@@ -1,0 +1,154 @@
+// Metrics: containers labelled observability.metrics_port on the observability network, the host
+// services in targets/*.json, and the host itself; all to Prometheus with host and env attached.
+
+discovery.relabel "containers" {
+	targets = discovery.docker.containers.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_observability_metrics_port"]
+		regex         = ".+"
+		action        = "keep"
+	}
+
+	// The one network the agent shares with every container it scrapes.
+	rule {
+		source_labels = ["__meta_docker_network_name"]
+		regex         = "observability"
+		action        = "keep"
+	}
+
+	// One target per container: discovery lists one per exposed port, and these collapse into one.
+	rule {
+		source_labels = ["__meta_docker_network_ip", "__meta_docker_container_label_observability_metrics_port"]
+		separator     = ":"
+		target_label  = "__address__"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_observability_metrics_path"]
+		regex         = "(.+)"
+		target_label  = "__metrics_path__"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_observability_service_name"]
+		target_label  = "service_name"
+	}
+
+	rule {
+		source_labels = ["service_name"]
+		target_label  = "job"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		target_label  = "instance"
+	}
+}
+
+// A target past these limits fails its scrape (TargetDown) rather than flooding Prometheus with series.
+prometheus.scrape "containers" {
+	targets                  = discovery.relabel.containers.output
+	scrape_interval          = "15s"
+	scrape_timeout           = "10s"
+	scrape_protocols         = ["OpenMetricsText1.0.0", "PrometheusText0.0.4"]
+	sample_limit             = 20000
+	label_limit              = 40
+	label_value_length_limit = 512
+	forward_to               = [prometheus.relabel.identity.receiver]
+}
+
+// Services running on the host itself: one JSON file per service, see targets/README.md.
+discovery.file "host_services" {
+	files            = ["/etc/alloy-targets/*.json"]
+	refresh_interval = "30s" // the default is 5m
+}
+
+discovery.relabel "host_services" {
+	targets = discovery.file.host_services.targets
+
+	rule {
+		source_labels = ["service_name"]
+		target_label  = "job"
+	}
+}
+
+prometheus.scrape "host_services" {
+	targets                  = discovery.relabel.host_services.output
+	scrape_interval          = "15s"
+	scrape_timeout           = "10s"
+	scrape_protocols         = ["OpenMetricsText1.0.0", "PrometheusText0.0.4"]
+	sample_limit             = 20000
+	label_limit              = 40
+	label_value_length_limit = 512
+	forward_to               = [prometheus.relabel.identity.receiver]
+}
+
+// The host: CPU, memory, disk and network, read from the host's /proc, /sys and root mounted read-only.
+prometheus.exporter.unix "host" {
+	procfs_path = "/host/proc"
+	sysfs_path  = "/host/sys"
+	rootfs_path = "/host/root"
+
+	filesystem {
+		mount_points_exclude = "^/(dev|proc|run/credentials/.+|sys|var/lib/docker/.+)($|/)"
+		fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tmpfs|tracefs)$"
+	}
+}
+
+prometheus.scrape "host" {
+	targets         = prometheus.exporter.unix.host.targets
+	job_name        = "node"
+	scrape_interval = "30s"
+	forward_to      = [prometheus.relabel.identity.receiver]
+}
+
+// host and env are the agent's to say: external_labels yield to a label a series already has, and the
+// agent's own loki_write_* series come with host set to the stack's address. Theirs become exported_*.
+prometheus.relabel "identity" {
+	rule {
+		source_labels = ["host"]
+		regex         = "(.+)"
+		target_label  = "exported_host"
+	}
+
+	rule {
+		source_labels = ["env"]
+		regex         = "(.+)"
+		target_label  = "exported_env"
+	}
+
+	rule {
+		target_label = "host"
+		replacement  = sys.env("HOST_NAME")
+	}
+
+	rule {
+		target_label = "env"
+		replacement  = sys.env("ENV")
+	}
+
+	forward_to = [prometheus.remote_write.central.receiver]
+}
+
+prometheus.remote_write "central" {
+	endpoint {
+		url            = sys.env("CENTRAL_URL") + "/api/v1/write"
+		send_exemplars = true
+
+		basic_auth {
+			username = sys.env("HOST_NAME")
+			password = sys.env("INGEST_PASSWORD")
+		}
+
+		tls_config {
+			insecure_skip_verify = sys.env("TLS_INSECURE_SKIP_VERIFY") == "true"
+		}
+	}
+
+	external_labels = {
+		host = sys.env("HOST_NAME"),
+		env  = sys.env("ENV"),
+	}
+}

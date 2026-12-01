@@ -1,0 +1,23 @@
+version: 2
+updates:
+  # One PR per image: a stack upgrade is read and tested one component at a time.
+  - package-ecosystem: docker-compose
+    directories: ["/server", "/agent", "/tests/e2e"]
+    target-branch: development
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+      include: scope
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: development
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope

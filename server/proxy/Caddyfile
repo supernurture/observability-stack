@@ -1,0 +1,35 @@
+# The stack's one door: TLS for everything, Grafana at /, and the three push endpoints behind basic
+# auth, one user per host. TLS_ISSUER is an email for Let's Encrypt, or "internal" for Caddy's own CA.
+{
+	admin :2019
+	metrics
+}
+
+{$DOMAIN} {
+	tls {$TLS_ISSUER:internal}
+
+	@ingest path /loki/api/v1/push /api/v1/write /otlp/*
+	handle @ingest {
+		basic_auth {
+			import /etc/caddy/users/*.caddy
+		}
+		handle /loki/api/v1/push {
+			reverse_proxy loki:3100
+		}
+		handle /api/v1/write {
+			reverse_proxy prometheus:9090
+		}
+		handle_path /otlp/* {
+			reverse_proxy tempo:4318
+		}
+	}
+
+	handle {
+		reverse_proxy grafana:3000
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

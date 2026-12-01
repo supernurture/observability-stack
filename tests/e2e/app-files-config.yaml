@@ -1,0 +1,37 @@
+# go-template in a container: logs to stderr, traces to the agent on the observability network.
+app:
+  name: e2e-files
+  version: 1.0.0
+  env: development
+server:
+  mode: release
+  port: 8080
+  timeout: 10s
+  shutdown_timeout: 8s
+  cors_origins: []
+  trusted_proxies: []
+databases:
+  postgres:
+    example:
+      host: postgres
+      port: 5432
+      user: postgres
+      password: postgres
+      database: example
+      opts: sslmode=disable
+redis:
+  example:
+    host: redis
+    port: 6379
+logger:
+  level: INFO
+  console: false
+  disable_file: false
+  path: /logs
+tracing:
+  enabled: true
+  endpoint: http://agent:4318
+  sample_ratio: 1.0
+metrics:
+  enabled: true
+  port: 9464

@@ -1,0 +1,54 @@
+# Every service that follows docs/contract.md: rate, errors and latency from its own request metrics,
+# which count every request whatever the trace sampling keeps.
+groups:
+  - name: services-recording
+    rules:
+      - record: service_name:http_server_requests:rate5m
+        expr: sum by (service_name, env) (rate(http_server_request_duration_seconds_count[5m]))
+
+      - record: service_name:http_server_errors:ratio_rate5m
+        expr: |
+          sum by (service_name, env) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[5m]))
+            / service_name:http_server_requests:rate5m
+
+      - record: service_name:http_server_request_duration_seconds:p95_5m
+        expr: histogram_quantile(0.95, sum by (service_name, env, le) (rate(http_server_request_duration_seconds_bucket[5m])))
+
+  - name: services
+    rules:
+      # Above 0.1 requests a second only: one failed request in a quiet minute is not an outage.
+      - alert: HighErrorRatio
+        expr: |
+          service_name:http_server_errors:ratio_rate5m > 0.05
+            and service_name:http_server_requests:rate5m > 0.1
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.service_name }} answers {{ $value | humanizePercentage }} of requests with a 5xx"
+          description: "More than 5% of {{ $labels.service_name }}'s requests in {{ $labels.env }} have failed for 10 minutes."
+          runbook: docs/runbooks/HighErrorRatio.md
+
+      - alert: HighLatency
+        expr: |
+          service_name:http_server_request_duration_seconds:p95_5m > 1
+            and service_name:http_server_requests:rate5m > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service_name }}'s p95 latency is {{ $value | humanizeDuration }}"
+          description: "The slowest 5% of {{ $labels.service_name }}'s requests in {{ $labels.env }} have taken over 1s for 10 minutes."
+          runbook: docs/runbooks/HighLatency.md
+
+      # A pool that is nearly always full makes requests wait for a connection before any query runs.
+      - alert: ConnectionPoolSaturated
+        expr: |
+          go_sql_in_use_connections / (go_sql_max_open_connections > 0) > 0.9
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service_name }}'s pool {{ $labels.db_name }} is over 90% in use"
+          description: "Requests on {{ $labels.service_name }} are likely waiting for a database connection."
+          runbook: docs/runbooks/ConnectionPoolSaturated.md

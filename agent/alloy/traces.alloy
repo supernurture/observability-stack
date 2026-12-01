@@ -1,0 +1,65 @@
+// Traces: services push OTLP here (gRPC 4317, HTTP 4318); the agent adds the host and forwards.
+otelcol.receiver.otlp "services" {
+	grpc {
+		endpoint = "0.0.0.0:4317"
+	}
+
+	http {
+		endpoint = "0.0.0.0:4318"
+	}
+
+	output {
+		traces = [otelcol.processor.memory_limiter.traces.input]
+	}
+}
+
+// Refuses spans (503, the service retries) before the agent runs out of memory. It measures the whole
+// process, so a burst of logs or metrics can trip it too.
+otelcol.processor.memory_limiter "traces" {
+	check_interval = "1s"
+	limit          = "256MiB"
+
+	output {
+		traces = [otelcol.processor.transform.host.input]
+	}
+}
+
+// host.name and the environment, unless the service set its own; logs and metrics get the same.
+otelcol.processor.transform "host" {
+	error_mode = "ignore"
+
+	trace_statements {
+		context    = "resource"
+		statements = [
+			"set(attributes[\"host.name\"], \"" + sys.env("HOST_NAME") + "\") where attributes[\"host.name\"] == nil",
+			"set(attributes[\"deployment.environment.name\"], \"" + sys.env("ENV") + "\") where attributes[\"deployment.environment.name\"] == nil",
+		]
+	}
+
+	output {
+		traces = [otelcol.processor.batch.traces.input]
+	}
+}
+
+otelcol.processor.batch "traces" {
+	output {
+		traces = [otelcol.exporter.otlphttp.central.input]
+	}
+}
+
+// The proxy maps /otlp/v1/traces to Tempo's OTLP receiver.
+otelcol.exporter.otlphttp "central" {
+	// At most an hour, and only while the in-memory queue has room: full, it drops spans after a 200.
+	retry_on_failure {
+		max_elapsed_time = "1h"
+	}
+
+	client {
+		endpoint = sys.env("CENTRAL_URL") + "/otlp"
+		auth     = otelcol.auth.basic.central.handler
+
+		tls {
+			insecure_skip_verify = sys.env("TLS_INSECURE_SKIP_VERIFY") == "true"
+		}
+	}
+}
